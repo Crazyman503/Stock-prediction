@@ -1,0 +1,55 @@
+services:
+  db:
+    image: postgres:16
+    container_name: stock_db
+    restart: always
+    environment:
+      POSTGRES_DB: ${DB_NAME}
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASS}
+    volumes:
+      - db_data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+
+  pipeline:
+    build: ./pipeline
+    container_name: stock_pipeline
+    restart: always
+    depends_on:
+      - db
+    env_file:
+      - .env
+
+  api:
+    build: ./api
+    container_name: stock_api
+    restart: always
+    depends_on:
+      - db
+    env_file:
+      - .env
+    ports:
+      - "8000:8000"
+
+  model:
+    build: ./model
+    container_name: stock_model
+    restart: always
+    depends_on:
+      - db
+    env_file:
+      - .env
+
+  frontend:
+    build: ./frontend
+    container_name: stock_frontend
+    restart: always
+    depends_on:
+      - api
+    ports:
+      - "80:80"
+
+volumes:
+  db_data:

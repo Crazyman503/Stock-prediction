@@ -1,0 +1,9 @@
+psycopg2-binary==2.9.11
+pandas==2.2.3
+numpy==1.26.4
+scikit-learn==1.4.0
+statsmodels==0.14.1
+prophet==1.1.5
+tensorflow==2.15.0
+keras==2.15.0
+xgboost==2.0.3
