@@ -37,6 +37,49 @@ CREATE TABLE IF NOT EXISTS model_metrics (
     evaluated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (symbol, model_used)
 );
+CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY,
+    email VARCHAR(255) UNIQUE NOT NULL,
+    password_hash VARCHAR(255) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS watchlists (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER REFERENCES users(id),
+    symbol VARCHAR(10) REFERENCES tickers(symbol),
+    added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (user_id, symbol)
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER REFERENCES users(id),
+    symbol VARCHAR(10) REFERENCES tickers(symbol),
+    alert_type VARCHAR(10) NOT NULL,
+    price_threshold NUMERIC(10,4) NOT NULL,
+    triggered BOOLEAN DEFAULT FALSE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS portfolio (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER REFERENCES users(id),
+    symbol VARCHAR(10) REFERENCES tickers(symbol),
+    shares NUMERIC(10,4) NOT NULL,
+    purchase_price NUMERIC(10,4) NOT NULL,
+    purchase_date DATE NOT NULL,
+    UNIQUE (user_id, symbol)
+);
+
+CREATE TABLE IF NOT EXISTS sentiment (
+    id SERIAL PRIMARY KEY,
+    symbol VARCHAR(10) REFERENCES tickers(symbol),
+    score NUMERIC(5,4),
+    label VARCHAR(10),
+    headline_count INTEGER,
+    analyzed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 
 
 INSERT INTO tickers (symbol, company_name) VALUES
