@@ -15,6 +15,13 @@ services:
     ports:
       - "5432:5432"
 
+  redis:
+    image: redis:7-alpine
+    container_name: stock_redis
+    restart: always
+    ports:
+      - "6379:6379"
+
   pipeline:
     build: ./pipeline
     container_name: stock_pipeline
