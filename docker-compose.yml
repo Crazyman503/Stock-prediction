@@ -18,7 +18,7 @@ services:
   pipeline:
     build: ./pipeline
     container_name: stock_pipeline
-    restart: always
+    restart: no
     depends_on:
       - db
     env_file:

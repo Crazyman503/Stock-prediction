@@ -1,5 +1,5 @@
-yfinance==0.2.54
-psycopg2-binary==2.9.11
-schedule==1.2.2
-pandas-datareader==0.10.0
-pandas==2.2.3
+psycopg2-binary
+python-dotenv
+schedule
+yfinance
+pandas
