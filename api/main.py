@@ -675,7 +675,91 @@ def system_status():
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+@app.get("/stocks/{symbol}/accuracy")
+@limiter.limit("30/minute")
+def get_accuracy(request: Request, symbol: str):
+    try:
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT
+                model_used,
+                predicted_date,
+                predicted_close,
+                actual_close,
+                error_pct
+            FROM predictions
+            WHERE symbol = %s
+            AND actual_close IS NOT NULL
+            ORDER BY model_used, predicted_date ASC
+        """, (symbol.upper(),))
+        data = cursor.fetchall()
+        cursor.close()
+        conn.close()
 
+        if not data:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No accuracy data yet for {symbol.upper()}"
+            )
+
+        return [dict(row) for row in data]
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/stocks/{symbol}/backtest")
+@limiter.limit("30/minute")
+def get_backtest(request: Request, symbol: str):
+    try:
+        conn = get_db()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT date, close as actual_price
+            FROM stock_prices
+            WHERE symbol = %s
+            ORDER BY date DESC
+            LIMIT 30
+        """, (symbol.upper(),))
+        actual = cursor.fetchall()
+
+        cursor.execute("""
+            SELECT
+                model_used,
+                predicted_date,
+                predicted_close,
+                actual_close,
+                error_pct
+            FROM predictions
+            WHERE symbol = %s
+            AND actual_close IS NOT NULL
+            ORDER BY model_used, predicted_date ASC
+        """, (symbol.upper(),))
+        predictions = cursor.fetchall()
+
+        cursor.execute("""
+            SELECT model_used, rmse, mape
+            FROM model_metrics
+            WHERE symbol = %s
+            ORDER BY mape ASC
+        """, (symbol.upper(),))
+        metrics = cursor.fetchall()
+
+        cursor.close()
+        conn.close()
+
+        return {
+            "actual": [dict(row) for row in actual],
+            "predictions": [dict(row) for row in predictions],
+            "metrics": [dict(row) for row in metrics]
+        }
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 # ── WebSocket ─────────────────────────────────────
 @app.websocket("/ws/{symbol}")
 async def websocket_endpoint(websocket: WebSocket, symbol: str):

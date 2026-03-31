@@ -14,4 +14,4 @@ COPY . .
 
 ENV PYTHONUNBUFFERED=1
 
-CMD ["python", "-u", "bulk_load.py"]
+CMD ["python", "-u", "fetch.py"]

@@ -1,4 +1,5 @@
 import os
+import sys
 import psycopg2
 import pandas as pd
 import numpy as np
@@ -6,7 +7,6 @@ from dotenv import load_dotenv
 from sklearn.preprocessing import MinMaxScaler
 from sklearn.metrics import mean_squared_error
 
-# Load local environment variables for PyCharm development
 load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env.local'))
 
 def get_db():
@@ -21,17 +21,13 @@ def get_db():
 def get_stock_data(symbol):
     conn = get_db()
     cursor = conn.cursor()
-
-    sql = """
-        SELECT date, close 
+    cursor.execute("""
+        SELECT date, close
         FROM stock_prices
         WHERE symbol = %s
         ORDER BY date ASC
-    """
-
-    cursor.execute(sql, (symbol.upper(),))
+    """, (symbol.upper(),))
     rows = cursor.fetchall()
-
     cursor.close()
     conn.close()
 
@@ -42,11 +38,7 @@ def get_stock_data(symbol):
     df = pd.DataFrame(rows, columns=["date", "close"])
     df["date"] = pd.to_datetime(df["date"])
     df.set_index("date", inplace=True)
-
-    # Convert to float — PostgreSQL returns Decimal type
-    # which causes issues with numpy and sklearn operations
     df["close"] = df["close"].astype(float)
-
     return df
 
 def scale_data(df):
@@ -65,7 +57,6 @@ def create_sequences(data, window=60):
 def calculate_metrics(actual, predicted):
     rmse = np.sqrt(mean_squared_error(actual, predicted))
     mape = np.mean(np.abs((actual - predicted) / actual) * 100)
-    # Convert to plain Python float — PostgreSQL can't handle numpy float64
     return {
         "RMSE": round(float(rmse), 4),
         "MAPE": round(float(mape), 4)
@@ -74,17 +65,16 @@ def calculate_metrics(actual, predicted):
 def store_predictions(symbol, predictions, model_name):
     conn = get_db()
     cursor = conn.cursor()
-    sql = """
-        INSERT INTO predictions (symbol, predicted_date, predicted_close, model_used)
-        VALUES (%s, %s, %s, %s)
-        ON CONFLICT (symbol, predicted_date, model_used)
-        DO UPDATE SET predicted_close = EXCLUDED.predicted_close
-    """
     rows = [
         (symbol.upper(), date, float(price), model_name)
         for date, price in predictions
     ]
-    cursor.executemany(sql, rows)
+    cursor.executemany("""
+        INSERT INTO predictions (symbol, predicted_date, predicted_close, model_used)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (symbol, predicted_date, model_used)
+        DO UPDATE SET predicted_close = EXCLUDED.predicted_close
+    """, rows)
     conn.commit()
     cursor.close()
     conn.close()
@@ -93,25 +83,108 @@ def store_predictions(symbol, predictions, model_name):
 def store_metrics(symbol, model_name, rmse, mape):
     conn = get_db()
     cursor = conn.cursor()
-    sql = """
+    cursor.execute("""
         INSERT INTO model_metrics (symbol, model_used, rmse, mape)
         VALUES (%s, %s, %s, %s)
         ON CONFLICT (symbol, model_used)
         DO UPDATE SET rmse = EXCLUDED.rmse, mape = EXCLUDED.mape
-    """
-    # Convert to plain Python float — PostgreSQL can't handle numpy float64
-    cursor.execute(sql, (symbol.upper(), model_name, float(rmse), float(mape)))
+    """, (symbol.upper(), model_name, float(rmse), float(mape)))
     conn.commit()
     cursor.close()
     conn.close()
     print(f"[{model_name}] Stored metrics for {symbol} RMSE={rmse} MAPE={mape}")
 
-if __name__ == "__main__":
-    from datetime import date, timedelta
+def evaluate_predictions(symbol):
+    conn = get_db()
+    cursor = conn.cursor()
 
-    fake_predictions = [
-        (date.today() + timedelta(days=i), 150.00 + i)
-        for i in range(0, 60)
-    ]
-    store_predictions("AAPL", fake_predictions, "TEST_MODEL")
-    store_metrics("AAPL", "TEST_MODEL", 2.5432, 1.2341)
+    cursor.execute("""
+        SELECT p.id, p.predicted_date, p.predicted_close, p.model_used
+        FROM predictions p
+        WHERE p.symbol = %s
+        AND p.actual_close IS NULL
+        AND p.predicted_date <= CURRENT_DATE
+    """, (symbol.upper(),))
+    pending = cursor.fetchall()
+
+    if not pending:
+        cursor.close()
+        conn.close()
+        return 0
+
+    updated = 0
+    for row in pending:
+        pred_id, pred_date, pred_close, model_used = row
+
+        cursor.execute("""
+            SELECT close FROM stock_prices
+            WHERE symbol = %s AND date = %s
+        """, (symbol.upper(), pred_date))
+        actual_row = cursor.fetchone()
+
+        if actual_row:
+            actual_close = float(actual_row[0])
+            predicted_close = float(pred_close)
+            error_pct = round(
+                abs((actual_close - predicted_close) / actual_close * 100), 4
+            )
+            cursor.execute("""
+                UPDATE predictions
+                SET actual_close = %s, error_pct = %s
+                WHERE id = %s
+            """, (actual_close, error_pct, pred_id))
+            updated += 1
+
+    conn.commit()
+    cursor.close()
+    conn.close()
+
+    if updated > 0:
+        print(f"[{symbol}] Evaluated {updated} predictions")
+
+    return updated
+
+def should_retrain(symbol, model_name, threshold=5.0, lookback_days=7):
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT AVG(error_pct) as avg_error, COUNT(*) as count
+        FROM predictions
+        WHERE symbol = %s
+        AND model_used = %s
+        AND actual_close IS NOT NULL
+        AND predicted_date >= CURRENT_DATE - INTERVAL '7 days'
+    """, (symbol, model_name))
+    result = cursor.fetchone()
+    cursor.close()
+    conn.close()
+
+    if result and result[0] and result[1] >= 3:
+        avg_error = float(result[0])
+        if avg_error > threshold:
+            print(f"[{model_name}] {symbol} avg error {avg_error:.2f}% exceeds {threshold}% — needs retrain")
+            return True
+        print(f"[{model_name}] {symbol} avg error {avg_error:.2f}% — within threshold")
+        return False
+
+    return True
+
+def get_model_accuracy_trend(symbol, model_name):
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT
+            predicted_date,
+            predicted_close,
+            actual_close,
+            error_pct
+        FROM predictions
+        WHERE symbol = %s
+        AND model_used = %s
+        AND actual_close IS NOT NULL
+        ORDER BY predicted_date ASC
+    """, (symbol.upper(), model_name))
+    rows = cursor.fetchall()
+    cursor.close()
+    conn.close()
+    return rows

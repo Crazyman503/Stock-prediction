@@ -1,6 +1,5 @@
 import sys
 import os
-import logging
 from datetime import datetime
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
@@ -9,18 +8,7 @@ from arima_model import run_arima
 from stock_prophet import run_prophet
 from lstm_model import run_lstm
 from xgboost_model import run_xgboost
-from utils import get_db
-
-# ── Logging Setup ─────────────────────────────────
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler("train.log")
-    ]
-)
-log = logging.getLogger(__name__)
+from utils import get_db, should_retrain
 
 MODELS = [
     ("ARIMA",   run_arima),
@@ -38,11 +26,7 @@ def get_tickers():
     conn.close()
     return tickers
 
-def train_symbol(symbol: str, models=None):
-    """
-    Run all models for a single ticker
-    If models list provided only run those models
-    """
+def train_symbol(symbol: str, models=None, force=False):
     if models is None:
         models = MODELS
 
@@ -50,64 +34,69 @@ def train_symbol(symbol: str, models=None):
 
     for model_name, model_fn in models:
         try:
-            log.info(f"Running {model_name} for {symbol}")
-            model_fn(symbol)
-            results[model_name] = "success"
-            log.info(f"{model_name} complete for {symbol}")
+            if force or should_retrain(symbol, model_name):
+                print(f"Training {model_name} for {symbol}...")
+                model_fn(symbol)
+                results[model_name] = "success"
+                print(f"{model_name} complete for {symbol}")
+            else:
+                results[model_name] = "skipped"
+                print(f"{model_name} for {symbol} within threshold — skipped")
         except Exception as e:
             results[model_name] = f"failed: {e}"
-            log.error(f"{model_name} failed for {symbol}: {e}")
+            print(f"{model_name} failed for {symbol}: {e}")
 
     return results
 
-def train_all(tickers=None, models=None):
-    """
-    Run all models for all tickers
-    Tracks success and failure per model per ticker
-    """
+def train_all(tickers=None, models=None, force=False):
     if tickers is None:
         tickers = get_tickers()
 
-    log.info(f"Starting training run — {len(tickers)} tickers")
-    log.info(f"Models: {[m[0] for m in (models or MODELS)]}")
-    log.info("=" * 50)
+    print(f"Starting training — {len(tickers)} tickers")
+    print(f"Models: {[m[0] for m in (models or MODELS)]}")
+    print(f"Force: {force}")
+    print("=" * 50)
 
     start_time = datetime.now()
-
-    overall_success = 0
-    overall_failed = 0
+    success = 0
+    failed = 0
+    skipped = 0
 
     for symbol in tickers:
-        log.info(f"\nProcessing {symbol}...")
-        results = train_symbol(symbol, models)
+        print(f"\nProcessing {symbol}...")
+        results = train_symbol(symbol, models, force)
 
         for model_name, status in results.items():
             if status == "success":
-                overall_success += 1
+                success += 1
+            elif status == "skipped":
+                skipped += 1
             else:
-                overall_failed += 1
-                log.warning(f"{symbol} {model_name}: {status}")
+                failed += 1
+                print(f"{symbol} {model_name}: {status}")
 
     elapsed = datetime.now() - start_time
 
-    log.info("\n" + "=" * 50)
-    log.info(f"Training complete!")
-    log.info(f"Total success: {overall_success}")
-    log.info(f"Total failed:  {overall_failed}")
-    log.info(f"Time elapsed:  {elapsed}")
-    log.info("=" * 50)
+    print(f"\n{'=' * 50}")
+    print(f"Training complete!")
+    print(f"Success:  {success}")
+    print(f"Skipped:  {skipped}")
+    print(f"Failed:   {failed}")
+    print(f"Elapsed:  {elapsed}")
+    print("=" * 50)
+
 
 if __name__ == "__main__":
-    # Usage examples:
-    # python train.py                    → run all models all tickers
-    # python train.py AAPL               → run all models for AAPL
-    # python train.py AAPL MSFT TSLA     → run all models for specific tickers
-    # python train.py --model ARIMA      → run only ARIMA for all tickers
-    # python train.py AAPL --model LSTM  → run only LSTM for AAPL
+    import sys as _sys
 
-    args = sys.argv[1:]
+    args = _sys.argv[1:]
 
-    # Parse --model flag
+    force = False
+    if "--force" in args:
+        force = True
+        args = [a for a in args if a != "--force"]
+        print("Force retrain enabled")
+
     selected_models = None
     if "--model" in args:
         model_idx = args.index("--model")
@@ -117,18 +106,17 @@ if __name__ == "__main__":
         model_map = {m[0].upper(): m for m in MODELS}
         if model_name in model_map:
             selected_models = [model_map[model_name]]
-            log.info(f"Running only {model_name} model")
+            print(f"Running only {model_name}")
         else:
-            log.error(f"Unknown model: {model_name}")
-            log.error(f"Available: {list(model_map.keys())}")
-            sys.exit(1)
+            print(f"Unknown model: {model_name}")
+            print(f"Available: {list(model_map.keys())}")
+            _sys.exit(1)
 
-    # Parse ticker symbols
     if args:
         tickers = [s.upper() for s in args]
-        log.info(f"Running for specific tickers: {tickers}")
+        print(f"Running for: {tickers}")
     else:
         tickers = get_tickers()
-        log.info(f"Running for all {len(tickers)} tickers from database")
+        print(f"Running for all {len(tickers)} tickers")
 
-    train_all(tickers=tickers, models=selected_models)
+    train_all(tickers=tickers, models=selected_models, force=force)

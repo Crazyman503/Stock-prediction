@@ -30,6 +30,8 @@ services:
       - db
     env_file:
       - .env
+    volumes:
+      - ./model:/model
 
   api:
     build: ./api
