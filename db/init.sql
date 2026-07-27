@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS predictions (
     predicted_date DATE NOT NULL,
     predicted_close NUMERIC(10,4),
     model_used VARCHAR(50),
+    actual_close NUMERIC(10,4),
+    error_pct NUMERIC(10,4),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (symbol, predicted_date, model_used)
 );

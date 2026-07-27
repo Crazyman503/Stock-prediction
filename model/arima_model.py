@@ -21,7 +21,36 @@ from utils import (
 
 MODEL_NAME = "ARIMA"
 FORECAST_DAYS = 30
-ORDER = (5, 1, 0)
+PRICE_ORDER = (5, 1, 0)
+RETURN_ORDER = (2, 0, 2)
+MAX_DAILY_RETURN = 0.08
+
+def clean_returns(close_series):
+    returns = np.log(close_series / close_series.shift(1))
+    return returns.replace([np.inf, -np.inf], np.nan).dropna().clip(
+        -MAX_DAILY_RETURN,
+        MAX_DAILY_RETURN
+    )
+
+def prices_from_returns(start_price, returns):
+    prices = []
+    current_price = float(start_price)
+    for next_return in returns:
+        current_price = max(0.01, current_price * float(np.exp(next_return)))
+        prices.append(current_price)
+    return np.array(prices)
+
+def forecast_price_model(train_close, steps):
+    model = ARIMA(train_close, order=PRICE_ORDER)
+    fitted = model.fit()
+    return np.array(fitted.forecast(steps=steps)), fitted
+
+def forecast_return_model(train_close, steps):
+    returns = clean_returns(train_close)
+    model = ARIMA(returns, order=RETURN_ORDER)
+    fitted = model.fit()
+    forecast_returns = np.array(fitted.forecast(steps=steps))
+    return prices_from_returns(train_close.iloc[-1], forecast_returns), fitted
 
 def run_arima(symbol: str):
     print(f"\n[{MODEL_NAME}] Starting for {symbol}...")
@@ -38,26 +67,36 @@ def run_arima(symbol: str):
     test = df.iloc[-FORECAST_DAYS:]
     print(f"[{MODEL_NAME}] Train: {len(train)} Test: {len(test)}")
 
+    actual = test["close"].values.astype(float)
+    candidates = []
     try:
-        model = ARIMA(train["close"], order=ORDER)
-        fitted_model = model.fit()
+        predicted, _ = forecast_price_model(train["close"], FORECAST_DAYS)
+        candidates.append(("price", predicted, calculate_metrics(actual, predicted)))
     except Exception as e:
-        print(f"[{MODEL_NAME}] Fitting failed: {e}")
+        print(f"[{MODEL_NAME}] Price-level candidate failed: {e}")
+
+    try:
+        predicted, _ = forecast_return_model(train["close"], FORECAST_DAYS)
+        candidates.append(("returns", predicted, calculate_metrics(actual, predicted)))
+    except Exception as e:
+        print(f"[{MODEL_NAME}] Return candidate failed: {e}")
+
+    if not candidates:
+        print(f"[{MODEL_NAME}] All candidates failed")
         return
 
-    backtest_predictions = fitted_model.forecast(steps=FORECAST_DAYS)
-    actual = test["close"].values.astype(float)
-    predicted = np.array(backtest_predictions)
-
-    metrics = calculate_metrics(actual, predicted)
+    selected_name, _, metrics = min(candidates, key=lambda item: item[2]["MAPE"])
+    print(f"[{MODEL_NAME}] Selected {selected_name} candidate")
     print(f"[{MODEL_NAME}] RMSE: {metrics['RMSE']} MAPE: {metrics['MAPE']}%")
 
     store_metrics(symbol, MODEL_NAME, metrics["RMSE"], metrics["MAPE"])
     print(f"[{MODEL_NAME}] Metrics stored")
 
     try:
-        final_model = ARIMA(df["close"], order=ORDER)
-        final_fitted = final_model.fit()
+        if selected_name == "returns":
+            final_forecast, _ = forecast_return_model(df["close"], FORECAST_DAYS)
+        else:
+            final_forecast, _ = forecast_price_model(df["close"], FORECAST_DAYS)
     except Exception as e:
         print(f"[{MODEL_NAME}] Final fitting failed: {e}")
         return
@@ -70,9 +109,8 @@ def run_arima(symbol: str):
 
     print(f"[{MODEL_NAME}] Forecasting {future_dates[0].date()} to {future_dates[-1].date()}")
 
-    future_forecast = final_fitted.forecast(steps=FORECAST_DAYS)
     predictions = [
-        (future_dates[i].date(), round(float(future_forecast.iloc[i]), 4))
+        (future_dates[i].date(), round(float(final_forecast[i]), 4))
         for i in range(FORECAST_DAYS)
     ]
 

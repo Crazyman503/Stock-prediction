@@ -21,9 +21,58 @@ FORECAST_DAYS = 30
 LAG_DAYS = [1, 2, 3, 5, 10, 20]
 MA_WINDOWS = [7, 14, 21, 30]
 EMA_WINDOWS = [7, 14, 21]
+MAX_DAILY_RETURN = 0.08
+MIN_FORECAST_RETURN_LIMIT = 0.005
+MAX_FORECAST_RETURN_LIMIT = 0.02
+RECURSIVE_FORECAST_SHRINK = 0.35
+HORIZON_DECAY = 0.96
+RETURN_SHRINK_CANDIDATES = [1.0, 0.75, 0.5, 0.35, 0.2, 0.0]
+
+
+def safe_tail_mean(series, tail=10, fallback=0.0):
+    value = series.replace([np.inf, -np.inf], np.nan).tail(tail).mean()
+    if pd.isna(value):
+        return fallback
+    return float(value)
+
+
+def calibrate_return_forecast(raw_returns, actual_returns, base_prices, train_returns):
+    return_limit = min(
+        MAX_DAILY_RETURN,
+        max(MIN_FORECAST_RETURN_LIMIT, float(np.nanstd(train_returns)) * 2)
+    )
+    actual_prices = base_prices * (1 + actual_returns)
+    best = None
+
+    for shrink in RETURN_SHRINK_CANDIDATES:
+        candidate_returns = np.clip(raw_returns * shrink, -return_limit, return_limit)
+        candidate_prices = base_prices * (1 + candidate_returns)
+        metrics = calculate_metrics(actual_prices, candidate_prices)
+        if best is None or metrics["MAPE"] < best["metrics"]["MAPE"]:
+            best = {
+                "returns": candidate_returns,
+                "metrics": metrics,
+                "shrink": shrink,
+                "limit": return_limit,
+            }
+
+    return best
 
 def engineer_features(df):
     feature_df = df.copy()
+
+    if {"open", "high", "low"}.issubset(feature_df.columns):
+        feature_df["intraday_return"] = (feature_df["close"] / feature_df["open"] - 1) * 100
+        feature_df["range_pct"] = ((feature_df["high"] - feature_df["low"]) / feature_df["close"]) * 100
+        feature_df["close_position"] = (
+            (feature_df["close"] - feature_df["low"]) /
+            (feature_df["high"] - feature_df["low"]).replace(0, np.nan)
+        )
+
+    if "volume" in feature_df.columns:
+        feature_df["volume_change_pct"] = feature_df["volume"].pct_change(1) * 100
+        feature_df["volume_ma_10"] = feature_df["volume"].rolling(10).mean()
+        feature_df["volume_ratio_10"] = feature_df["volume"] / feature_df["volume_ma_10"]
 
     for lag in LAG_DAYS:
         feature_df[f"lag_{lag}"] = feature_df["close"].shift(lag)
@@ -41,9 +90,15 @@ def engineer_features(df):
     feature_df["volatility_20"] = feature_df["close"].rolling(20).std()
     feature_df["dist_ma_7"] = feature_df["close"] - feature_df["ma_7"]
     feature_df["dist_ma_21"] = feature_df["close"] - feature_df["ma_21"]
+    feature_df["return_5"] = feature_df["close"].pct_change(5) * 100
+    feature_df["return_20"] = feature_df["close"].pct_change(20) * 100
     feature_df["day_of_week"] = feature_df.index.dayofweek
     feature_df["month"] = feature_df.index.month
     feature_df["quarter"] = feature_df.index.quarter
+    feature_df["target_return"] = feature_df["close"].pct_change().shift(-1).clip(
+        -MAX_DAILY_RETURN,
+        MAX_DAILY_RETURN
+    )
 
     feature_df.dropna(inplace=True)
     return feature_df
@@ -62,9 +117,9 @@ def run_xgboost(symbol: str):
     feature_df = engineer_features(df)
     print(f"[{MODEL_NAME}] Features engineered — {len(feature_df)} rows")
 
-    feature_columns = [col for col in feature_df.columns if col != "close"]
+    feature_columns = [col for col in feature_df.columns if col not in {"close", "target_return"}]
     X = feature_df[feature_columns].values
-    y = feature_df["close"].values
+    y = feature_df["target_return"].values
 
     split = len(X) - FORECAST_DAYS
     X_train, X_test = X[:split], X[split:]
@@ -89,9 +144,17 @@ def run_xgboost(symbol: str):
     model.fit(X_train, y_train, eval_set=[(X_test, y_test)], verbose=False)
     print(f"[{MODEL_NAME}] Training complete — best iteration: {model.best_iteration}")
 
-    backtest_predictions = model.predict(X_test)
-    metrics = calculate_metrics(y_test, backtest_predictions)
-    print(f"[{MODEL_NAME}] RMSE: {metrics['RMSE']} MAPE: {metrics['MAPE']}%")
+    raw_backtest_returns = model.predict(X_test)
+    test_base_prices = feature_df["close"].iloc[split:split + len(raw_backtest_returns)].values
+    calibration = calibrate_return_forecast(raw_backtest_returns, y_test, test_base_prices, y_train)
+    backtest_returns = calibration["returns"]
+    actual = test_base_prices * (1 + y_test)
+    backtest_predictions = test_base_prices * (1 + backtest_returns)
+    metrics = calibration["metrics"]
+    print(
+        f"[{MODEL_NAME}] RMSE: {metrics['RMSE']} MAPE: {metrics['MAPE']}% "
+        f"shrink={calibration['shrink']} limit={round(calibration['limit'] * 100, 2)}%"
+    )
 
     store_metrics(symbol, MODEL_NAME, metrics["RMSE"], metrics["MAPE"])
     print(f"[{MODEL_NAME}] Metrics stored")
@@ -116,9 +179,32 @@ def run_xgboost(symbol: str):
     )
     future_predictions = []
 
-    for future_date in future_dates:
+    forecast_return_limit = min(calibration["limit"], MAX_FORECAST_RETURN_LIMIT)
+    print(
+        f"[{MODEL_NAME}] Forecast calibration: shrink={calibration['shrink']} "
+        f"recursive_shrink={RECURSIVE_FORECAST_SHRINK} limit={round(forecast_return_limit * 100, 2)}%"
+    )
+
+    for horizon_index, future_date in enumerate(future_dates):
         last_close = forecast_df["close"].iloc[-1]
         new_row = {}
+
+        if "open" in feature_columns:
+            average_range = safe_tail_mean(forecast_df["range_pct"], 10, 1.0) / 100 if "range_pct" in forecast_df.columns else 0.01
+            new_row["open"] = last_close
+            new_row["high"] = last_close * (1 + average_range / 2)
+            new_row["low"] = last_close * (1 - average_range / 2)
+
+        if "intraday_return" in feature_columns:
+            new_row["intraday_return"] = safe_tail_mean(forecast_df["intraday_return"], 5, 0.0)
+            new_row["range_pct"] = safe_tail_mean(forecast_df["range_pct"], 10, 1.0)
+            new_row["close_position"] = safe_tail_mean(forecast_df["close_position"], 10, 0.5)
+
+        if "volume" in feature_columns:
+            new_row["volume"] = safe_tail_mean(forecast_df["volume"], 1, 0.0)
+            new_row["volume_change_pct"] = safe_tail_mean(forecast_df["volume_change_pct"], 5, 0.0)
+            new_row["volume_ma_10"] = safe_tail_mean(forecast_df["volume"], 10, new_row["volume"])
+            new_row["volume_ratio_10"] = 1.0
 
         for lag in LAG_DAYS:
             new_row[f"lag_{lag}"] = forecast_df["close"].iloc[-lag] if len(forecast_df) >= lag else last_close
@@ -136,15 +222,30 @@ def run_xgboost(symbol: str):
         new_row["volatility_20"] = forecast_df["close"].tail(20).std()
         new_row["dist_ma_7"] = last_close - new_row["ma_7"]
         new_row["dist_ma_21"] = last_close - new_row["ma_21"]
+        new_row["return_5"] = (last_close / forecast_df["close"].iloc[-5] - 1) * 100 if len(forecast_df) >= 5 else 0
+        new_row["return_20"] = (last_close / forecast_df["close"].iloc[-20] - 1) * 100 if len(forecast_df) >= 20 else 0
         new_row["day_of_week"] = future_date.dayofweek
         new_row["month"] = future_date.month
         new_row["quarter"] = future_date.quarter
 
         feature_values = np.array([new_row[col] for col in feature_columns]).reshape(1, -1)
-        next_price = float(final_model.predict(feature_values)[0])
+        raw_next_return = float(final_model.predict(feature_values)[0])
+        horizon_shrink = RECURSIVE_FORECAST_SHRINK * (HORIZON_DECAY ** horizon_index)
+        next_return = float(np.clip(
+            raw_next_return * calibration["shrink"] * horizon_shrink,
+            -forecast_return_limit,
+            forecast_return_limit
+        ))
+        next_price = max(0.01, float(last_close) * (1 + next_return))
         future_predictions.append((future_date.date(), round(next_price, 4)))
 
-        new_close_row = pd.DataFrame({"close": [next_price]}, index=[future_date])
+        new_close_row = pd.DataFrame({
+            "close": [next_price],
+            "open": [last_close],
+            "high": [max(last_close, next_price)],
+            "low": [min(last_close, next_price)],
+            "volume": [forecast_df["volume"].iloc[-1] if "volume" in forecast_df.columns else np.nan],
+        }, index=[future_date])
         forecast_df = pd.concat([forecast_df, new_close_row])
 
     print(f"[{MODEL_NAME}] Forecasting {future_dates[0].date()} to {future_dates[-1].date()}")

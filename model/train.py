@@ -4,18 +4,18 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
 
-from arima_model import run_arima
-from stock_prophet import run_prophet
-from lstm_model import run_lstm
-from xgboost_model import run_xgboost
 from utils import get_db, should_retrain
 
 MODELS = [
-    ("ARIMA",   run_arima),
-    ("Prophet", run_prophet),
-    ("LSTM",    run_lstm),
-    ("XGBoost", run_xgboost),
+    ("ARIMA", "arima_model", "run_arima"),
+    ("Prophet", "stock_prophet", "run_prophet"),
+    ("LSTM", "lstm_model", "run_lstm"),
+    ("XGBoost", "xgboost_model", "run_xgboost"),
 ]
+
+def load_model_fn(module_name, function_name):
+    module = __import__(module_name, fromlist=[function_name])
+    return getattr(module, function_name)
 
 def get_tickers():
     conn = get_db()
@@ -32,10 +32,11 @@ def train_symbol(symbol: str, models=None, force=False):
 
     results = {}
 
-    for model_name, model_fn in models:
+    for model_name, module_name, function_name in models:
         try:
             if force or should_retrain(symbol, model_name):
                 print(f"Training {model_name} for {symbol}...")
+                model_fn = load_model_fn(module_name, function_name)
                 model_fn(symbol)
                 results[model_name] = "success"
                 print(f"{model_name} complete for {symbol}")

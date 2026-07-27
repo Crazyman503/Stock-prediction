@@ -22,7 +22,7 @@ def get_stock_data(symbol):
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute("""
-        SELECT date, close
+        SELECT date, open, high, low, close, volume
         FROM stock_prices
         WHERE symbol = %s
         ORDER BY date ASC
@@ -33,12 +33,14 @@ def get_stock_data(symbol):
 
     if not rows:
         print(f"No data found for {symbol}")
-        return pd.DataFrame(columns=["close"])
+        return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
 
-    df = pd.DataFrame(rows, columns=["date", "close"])
+    df = pd.DataFrame(rows, columns=["date", "open", "high", "low", "close", "volume"])
     df["date"] = pd.to_datetime(df["date"])
     df.set_index("date", inplace=True)
-    df["close"] = df["close"].astype(float)
+    for column in ["open", "high", "low", "close", "volume"]:
+        df[column] = df[column].astype(float)
+    df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=["close"])
     return df
 
 def scale_data(df):
@@ -87,7 +89,10 @@ def store_metrics(symbol, model_name, rmse, mape):
         INSERT INTO model_metrics (symbol, model_used, rmse, mape)
         VALUES (%s, %s, %s, %s)
         ON CONFLICT (symbol, model_used)
-        DO UPDATE SET rmse = EXCLUDED.rmse, mape = EXCLUDED.mape
+        DO UPDATE SET
+            rmse = EXCLUDED.rmse,
+            mape = EXCLUDED.mape,
+            evaluated_at = CURRENT_TIMESTAMP
     """, (symbol.upper(), model_name, float(rmse), float(mape)))
     conn.commit()
     cursor.close()

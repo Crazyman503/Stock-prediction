@@ -48,6 +48,8 @@ def fetch_daily_data(symbol, retries=3):
 
             rows = []
             for date_idx, row in df.iterrows():
+                if pd.isna(row["open"]) or pd.isna(row["high"]) or pd.isna(row["low"]) or pd.isna(row["close"]):
+                    continue
                 rows.append((
                     symbol,
                     date_idx.date(),
